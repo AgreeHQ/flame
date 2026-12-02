@@ -641,4 +641,402 @@ defmodule FLAME.FLAMETest do
     Supervisor.stop(pool_pid)
     refute File.exists?(artifact)
   end
+
+  describe "always-on runners" do
+    defp start_pool(config, opts) do
+      start_supervised!({Pool, Keyword.merge(opts, name: config.test)})
+      Process.whereis(config.test)
+    end
+
+    defp pool_runner_pids(pool_pid) do
+      pool_pid
+      |> :sys.get_state()
+      |> Map.fetch!(:runners)
+      |> Enum.map(fn {_, r} -> r.pid end)
+      |> Enum.filter(&Process.alive?/1)
+    end
+
+    defp min_runner_pids(pool_pid) do
+      pool_pid
+      |> :sys.get_state()
+      |> Map.fetch!(:runners)
+      |> Enum.filter(fn {_, r} -> r.min end)
+      |> Enum.map(fn {_, r} -> r.pid end)
+    end
+
+    defp pool_total_count(pool_pid) do
+      state = :sys.get_state(pool_pid)
+      map_size(state.runners) + map_size(state.pending_runners)
+    end
+
+    defp await_runners(pool_pid, count, timeout \\ 1_000) do
+      deadline = System.monotonic_time(:millisecond) + timeout
+      do_await_runners(pool_pid, count, deadline)
+    end
+
+    defp do_await_runners(pool_pid, count, deadline) do
+      pids = pool_runner_pids(pool_pid)
+
+      cond do
+        length(pids) == count ->
+          pids
+
+        System.monotonic_time(:millisecond) > deadline ->
+          flunk("expected #{count} runners, got #{length(pids)}")
+
+        true ->
+          Process.sleep(10)
+          do_await_runners(pool_pid, count, deadline)
+      end
+    end
+
+    defp kill_runner(pid) do
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+    end
+
+    # a call that holds its runner busy, and is not linked to the test
+    defp busy_call(pool, time) do
+      parent = self()
+      ref = make_ref()
+
+      pid =
+        spawn(fn ->
+          FLAME.call(pool, fn ->
+            send(parent, {ref, :called})
+            Process.sleep(time)
+          end)
+        end)
+
+      assert_receive {^ref, :called}, 2_000
+      pid
+    end
+
+    # on_grow_start hook: reports each async boot, holds the first `:hold` boots until they get
+    # `:release`, fails the first `:fail` boots
+    defp boot_hook(parent, opts \\ []) do
+      fail = Keyword.get(opts, :fail, 0)
+      delay = Keyword.get(opts, :delay, 0)
+      hold = Keyword.get(opts, :hold, 0)
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      fn meta ->
+        send(parent, {:boot, System.monotonic_time(:millisecond), meta})
+        attempt = Agent.get_and_update(counter, &{&1 + 1, &1 + 1})
+        if delay > 0, do: Process.sleep(delay)
+
+        if attempt <= hold do
+          send(parent, {:held, self()})
+
+          receive do
+            :release -> :ok
+          end
+        end
+
+        if attempt <= fail, do: raise("boom")
+      end
+    end
+
+    test "a lost always-on runner is replaced at once", config do
+      pool = start_pool(config, min: 2, max: 3, max_concurrency: 1, idle_shutdown_after: 200)
+      [a, b] = pool_runner_pids(pool)
+      kill_runner(a)
+
+      pids = await_runners(pool, 2)
+      assert b in pids
+      refute a in pids
+    end
+
+    test "a replacement stays on when the pool is idle", config do
+      pool = start_pool(config, min: 2, max: 3, max_concurrency: 1, idle_shutdown_after: 200)
+      [a, _b] = pool_runner_pids(pool)
+      kill_runner(a)
+      pids = Enum.sort(await_runners(pool, 2))
+
+      Process.sleep(700)
+      assert Enum.sort(pool_runner_pids(pool)) == pids
+      assert length(min_runner_pids(pool)) == 2
+    end
+
+    test "two always-on runners lost together are both replaced", config do
+      pool = start_pool(config, min: 2, max: 3, max_concurrency: 1, idle_shutdown_after: 200)
+      [a, b] = pool_runner_pids(pool)
+      Process.exit(a, :kill)
+      Process.exit(b, :kill)
+
+      pids = await_runners(pool, 2)
+      assert Enum.all?(pids, &(&1 not in [a, b]))
+      Process.sleep(500)
+      assert Enum.sort(pool_runner_pids(pool)) == Enum.sort(pids)
+    end
+
+    test "an always-on runner lost while extra runners are busy is replaced at once", config do
+      pool = start_pool(config, min: 2, max: 4, max_concurrency: 1, idle_shutdown_after: 300)
+      busy_call(config.test, 2_000)
+      busy_call(config.test, 2_000)
+      busy_call(config.test, 2_000)
+      assert [_, _, _] = pool_runner_pids(pool)
+
+      [a, _] = min_runner_pids(pool)
+      kill_runner(a)
+
+      # the extra runner is still busy: the replacement does not wait for it to idle out
+      assert a not in await_runners(pool, 3, 1_000)
+
+      # calls end, the extra runner idles out, the always-on pair stays
+      [_, _] = pids = await_runners(pool, 2, 4_000)
+      Process.sleep(700)
+      assert Enum.sort(pool_runner_pids(pool)) == Enum.sort(pids)
+      assert length(min_runner_pids(pool)) == 2
+    end
+
+    test "a lost replacement is replaced too", config do
+      pool = start_pool(config, min: 1, max: 2, max_concurrency: 1, idle_shutdown_after: 200)
+      [a] = pool_runner_pids(pool)
+      kill_runner(a)
+      [b] = await_runners(pool, 1)
+      refute b == a
+
+      kill_runner(b)
+      [c] = await_runners(pool, 1)
+      refute c in [a, b]
+
+      Process.sleep(600)
+      assert pool_runner_pids(pool) == [c]
+    end
+
+    test "calls waiting for a lost runner run on its replacement", config do
+      pool = start_pool(config, min: 1, max: 1, max_concurrency: 1)
+      busy = busy_call(config.test, 10_000)
+      assert busy
+
+      tasks =
+        for i <- 1..2 do
+          Task.async(fn -> FLAME.call(config.test, fn -> {:ran, i} end, timeout: 3_000) end)
+        end
+
+      wait_until(fn -> FLAME.Queue.size(:sys.get_state(pool).waiting) == 2 end)
+      [a] = pool_runner_pids(pool)
+      kill_runner(a)
+
+      assert tasks |> Enum.map(&Task.await(&1, 3_000)) |> Enum.sort() == [ran: 1, ran: 2]
+    end
+
+    test "replacing a lost runner never takes the pool above max", config do
+      hook = boot_hook(self(), delay: 300)
+
+      pool =
+        start_pool(config,
+          min: 2,
+          max: 3,
+          max_concurrency: 1,
+          idle_shutdown_after: 300,
+          on_grow_start: hook
+        )
+
+      busy_call(config.test, 1_500)
+      busy_call(config.test, 1_500)
+      busy_call(config.test, 1_500)
+      assert_receive {:boot, _, _}
+      assert pool_total_count(pool) == 3
+
+      [a, _] = min_runner_pids(pool)
+      kill_runner(a)
+
+      # more calls arrive while the replacement boots
+      callers =
+        for _ <- 1..3 do
+          Task.async(fn -> FLAME.call(config.test, fn -> :ok end, timeout: 5_000) end)
+        end
+
+      deadline = System.monotonic_time(:millisecond) + 1_000
+
+      Stream.repeatedly(fn ->
+        assert pool_total_count(pool) <= 3
+        Process.sleep(10)
+      end)
+      |> Enum.take_while(fn _ -> System.monotonic_time(:millisecond) < deadline end)
+
+      assert Enum.map(callers, &Task.await(&1, 5_000)) == [:ok, :ok, :ok]
+      assert length(min_runner_pids(pool)) == 2
+    end
+
+    @tag :capture_log
+    test "a failed replacement boot is retried after one second", config do
+      hook = boot_hook(self(), fail: 1)
+      pool = start_pool(config, min: 1, max: 2, max_concurrency: 1, on_grow_start: hook)
+      [a] = pool_runner_pids(pool)
+      kill_runner(a)
+
+      assert_receive {:boot, t1, %{count: 1}}, 500
+      assert_receive {:boot, t2, %{count: 1}}, 2_500
+      assert t2 - t1 >= 800
+
+      [b] = await_runners(pool, 1)
+      assert b != a
+    end
+
+    @tag :capture_log
+    test "a replacement boot that fails repeatedly is retried until it boots", config do
+      hook = boot_hook(self(), fail: 3)
+
+      pool =
+        start_pool(config,
+          min: 1,
+          max: 2,
+          max_concurrency: 1,
+          idle_shutdown_after: 200,
+          on_grow_start: hook
+        )
+
+      [a] = pool_runner_pids(pool)
+      kill_runner(a)
+
+      times =
+        for _ <- 1..4 do
+          assert_receive {:boot, t, _}, 2_500
+          t
+        end
+
+      assert times |> Enum.chunk_every(2, 1, :discard) |> Enum.all?(fn [x, y] -> y - x >= 800 end)
+      [b] = await_runners(pool, 1)
+      Process.sleep(600)
+      assert pool_runner_pids(pool) == [b]
+      refute_received {:boot, _, _}
+    end
+
+    @tag :capture_log
+    test "failed boots of a replacement and of an extra runner are both retried", config do
+      hook = boot_hook(self(), fail: 2, hold: 2)
+
+      pool =
+        start_pool(config,
+          min: 1,
+          max: 2,
+          max_concurrency: 1,
+          idle_shutdown_after: 300,
+          on_grow_start: hook
+        )
+
+      [a] = pool_runner_pids(pool)
+      kill_runner(a)
+      # two calls wait: one boot is for the replacement, one for an extra runner
+      callers =
+        for _ <- 1..2 do
+          Task.async(fn -> FLAME.call(config.test, fn -> :ok end, timeout: 10_000) end)
+        end
+
+      # both boots are under way together, then both fail
+      assert_receive {:held, p1}, 1_000
+      assert_receive {:held, p2}, 1_000
+      assert p1 != p2
+      assert_receive {:boot, _, _}
+      assert_receive {:boot, _, _}
+      failed_at = System.monotonic_time(:millisecond)
+      send(p1, :release)
+      send(p2, :release)
+
+      # both are tried again, after the pause
+      for _ <- 1..2 do
+        assert_receive {:boot, t, _}, 2_500
+        assert t - failed_at >= 800
+      end
+
+      assert Enum.map(callers, &Task.await(&1, 10_000)) == [:ok, :ok]
+
+      # the extra runner idles out, the always-on runner stays
+      wait_until(fn -> length(min_runner_pids(pool)) == 1 end)
+      [b] = min_runner_pids(pool)
+      Process.sleep(900)
+      assert pool_runner_pids(pool) == [b]
+    end
+
+    @tag :capture_log
+    test "a lost always-on runner is replaced at once while an extra boot waits to retry",
+         config do
+      hook = boot_hook(self(), fail: 1)
+
+      pool =
+        start_pool(config,
+          min: 1,
+          max: 2,
+          max_concurrency: 1,
+          idle_shutdown_after: 300,
+          on_grow_start: hook
+        )
+
+      [a] = pool_runner_pids(pool)
+      busy_call(config.test, 5_000)
+      caller = Task.async(fn -> FLAME.call(config.test, fn -> :ok end, timeout: 10_000) end)
+
+      # the extra boot fails and waits for the retry timer
+      assert_receive {:boot, _, %{count: 2}}, 1_000
+      wait_until(fn -> :sys.get_state(pool).async_boot_timer != nil end)
+
+      kill_runner(a)
+      killed_at = System.monotonic_time(:millisecond)
+
+      assert_receive {:boot, t, _}, 1_000
+      assert t - killed_at < 500
+      assert Task.await(caller, 10_000) == :ok
+    end
+
+    @tag :capture_log
+    test "a failed extra boot is not retried when its caller gave up", config do
+      hook = boot_hook(self(), fail: 1)
+
+      pool =
+        start_pool(config,
+          min: 1,
+          max: 2,
+          max_concurrency: 1,
+          idle_shutdown_after: 200,
+          on_grow_start: hook
+        )
+
+      busy_call(config.test, 5_000)
+
+      gave_up = spawn(fn -> FLAME.call(config.test, fn -> :ok end, timeout: 300) end)
+      ref = Process.monitor(gave_up)
+      assert_receive {:boot, _, %{count: 2}}, 500
+      assert_receive {:DOWN, ^ref, :process, _, {:timeout, _}}, 1_000
+
+      refute_receive {:boot, _, _}, 1_500
+      assert length(pool_runner_pids(pool)) == 1
+    end
+
+    test "an extra runner that idles out is not replaced", config do
+      hook = boot_hook(self())
+
+      pool =
+        start_pool(config,
+          min: 1,
+          max: 2,
+          max_concurrency: 1,
+          idle_shutdown_after: 200,
+          on_grow_start: hook
+        )
+
+      [a] = pool_runner_pids(pool)
+
+      busy_call(config.test, 200)
+      busy_call(config.test, 200)
+      assert_receive {:boot, _, _}
+      assert length(pool_runner_pids(pool)) == 2
+
+      assert [^a] = await_runners(pool, 1, 2_000)
+      Process.sleep(1_500)
+      assert pool_runner_pids(pool) == [a]
+      refute_received {:boot, _, _}
+    end
+
+    defp wait_until(fun, timeout \\ 1_000) do
+      deadline = System.monotonic_time(:millisecond) + timeout
+
+      Stream.repeatedly(fn -> fun.() || (Process.sleep(10) && false) end)
+      |> Enum.find(fn ok -> ok || System.monotonic_time(:millisecond) > deadline end)
+      |> then(fn ok -> assert ok, "condition not met in #{timeout}ms" end)
+    end
+  end
 end

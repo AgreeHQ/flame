@@ -1,7 +1,7 @@
 defmodule FLAME.Pool.RunnerState do
   @moduledoc false
 
-  defstruct count: nil, pid: nil, monitor_ref: nil
+  defstruct count: nil, pid: nil, monitor_ref: nil, min: false
 end
 
 defmodule FLAME.Pool.WaitingState do
@@ -37,6 +37,8 @@ defmodule FLAME.Pool do
   """
   use GenServer
 
+  require Logger
+
   alias FLAME.{Pool, Runner, Queue, CodeSync}
   alias FLAME.Pool.{RunnerState, WaitingState, Caller}
 
@@ -65,6 +67,8 @@ defmodule FLAME.Pool do
             on_grow_end: nil,
             on_shrink: nil,
             async_boot_timer: nil,
+            pending_min_runners: MapSet.new(),
+            min_boot_retries: 0,
             track_resources: false,
             base_sync_stream: nil
 
@@ -116,7 +120,9 @@ defmodule FLAME.Pool do
           {10_000, fn -> Supervisor.which_children(MySup) == []}
 
     * `:min_idle_shutdown_after` - The same behavior of `:idle_shutdown_after`, but applied
-      to the the `:min` pool runners. Defaults to `:infinity`.
+      to the the `:min` pool runners. Defaults to `:infinity`. While it is `:infinity`, the
+      pool starts a replacement when a `:min` runner is lost, and retries a failed boot after
+      one second.
 
     * `:on_grow_start` - The optional function to be called when the pool starts booting a new
       runner beyond the configured `:min`. The function receives a map with the following metadata:
@@ -488,7 +494,14 @@ defmodule FLAME.Pool do
   end
 
   def handle_info(:async_boot_continue, %Pool{} = state) do
-    {:noreply, async_boot_runner(%{state | async_boot_timer: nil})}
+    state = boot_missing_min_runners(%{state | async_boot_timer: nil, min_boot_retries: 0})
+
+    # the waiting callers may have left since the failed boot
+    if has_unmet_servicable_demand?(state) do
+      {:noreply, async_boot_runner(state)}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_info({:cancel, ref, caller_pid, reason}, state) do
@@ -654,7 +667,7 @@ defmodule FLAME.Pool do
       )
       |> Enum.reduce(state, fn
         {:ok, {:ok, pid}}, acc ->
-          {_runner, new_acc} = put_runner(acc, pid)
+          {_runner, new_acc} = put_runner(acc, pid, true)
           new_acc
 
         {:exit, reason}, _acc ->
@@ -671,21 +684,59 @@ defmodule FLAME.Pool do
     %{state | async_boot_timer: timer}
   end
 
-  defp async_boot_runner(%Pool{on_grow_start: on_grow_start, name: name} = state) do
+  defp async_boot_runner(%Pool{on_grow_start: on_grow_start, name: name} = state, min? \\ false) do
     new_count = runner_count(state) + 1
+    # a runner that keeps the pool at `:min` follows the `:min` idle shutdown, so it stays on
+    runner_opts = if min?, do: [idle_shutdown_after: state.min_idle_shutdown_after], else: []
 
     task =
       Task.Supervisor.async_nolink(state.task_sup, fn ->
         if on_grow_start, do: on_grow_start.(%{count: new_count, name: name, pid: self()})
 
-        start_child_runner(state)
+        start_child_runner(state, runner_opts)
       end)
 
     new_pending = Map.put(state.pending_runners, task.ref, task.pid)
-    %{state | pending_runners: new_pending}
+
+    new_pending_min =
+      if min?,
+        do: MapSet.put(state.pending_min_runners, task.ref),
+        else: state.pending_min_runners
+
+    %{state | pending_runners: new_pending, pending_min_runners: new_pending_min}
   end
 
-  defp start_child_runner(%Pool{} = state, runner_opts \\ []) do
+  # Keeping `:min` runners is on unless the `:min` runners idle down on their own.
+  defp min_runner_deficit(%Pool{min_idle_shutdown_after: :infinity} = state) do
+    min_runners =
+      Enum.count(state.runners, fn {_ref, %RunnerState{min: min?}} -> min? end) +
+        MapSet.size(state.pending_min_runners)
+
+    max(state.min - min_runners, 0)
+  end
+
+  defp min_runner_deficit(%Pool{}), do: 0
+
+  # A runner lost now is replaced at once. Failed `:min` boots are not: they wait for the
+  # retry timer, which boots every `:min` runner still missing.
+  defp replace_lost_min_runners(%Pool{} = state) do
+    boot_missing_min_runners(state, state.min_boot_retries)
+  end
+
+  defp boot_missing_min_runners(%Pool{} = state, held \\ 0) do
+    count = min(min_runner_deficit(state) - held, state.max - runner_count(state))
+
+    Enum.reduce(List.duplicate(:boot, max(count, 0)), state, fn :boot, acc ->
+      Logger.info(
+        "FLAME pool #{inspect(acc.name)} starts a replacement runner, " <>
+          "now at #{runner_count(acc) + 1} of #{acc.min} min"
+      )
+
+      async_boot_runner(acc, true)
+    end)
+  end
+
+  defp start_child_runner(%Pool{} = state, runner_opts) do
     opts = Keyword.merge(state.runner_opts, runner_opts)
     name = Module.concat(state.name, "Runner#{map_size(state.runners) + 1}")
 
@@ -707,9 +758,9 @@ defmodule FLAME.Pool do
     end
   end
 
-  defp put_runner(%Pool{} = state, pid) when is_pid(pid) do
+  defp put_runner(%Pool{} = state, pid, min?) when is_pid(pid) do
     ref = Process.monitor(pid)
-    runner = %RunnerState{count: 0, pid: pid, monitor_ref: ref}
+    runner = %RunnerState{count: 0, pid: pid, monitor_ref: ref, min: min?}
     new_state = %{state | runners: Map.put(state.runners, runner.monitor_ref, runner)}
     {runner, new_state}
   end
@@ -808,25 +859,42 @@ defmodule FLAME.Pool do
 
     state =
       case state.runners do
-        %{^ref => _} -> drop_child_runner(state, ref)
-        %{} -> state
+        %{^ref => _} ->
+          state
+          |> drop_child_runner(ref)
+          |> replace_lost_min_runners()
+
+        %{} ->
+          state
       end
 
     case state.pending_runners do
       %{^ref => _} ->
-        state = %{state | pending_runners: Map.delete(state.pending_runners, ref)}
-        # we rate limit this to avoid many failed async boot attempts
-        if has_unmet_servicable_demand?(state) do
+        {min?, pending_min_runners} = pop_pending_min_runner(state.pending_min_runners, ref)
+
+        state = %{
           state
-          |> maybe_on_grow_end(pid, {:exit, reason})
-          |> schedule_async_boot_runner()
+          | pending_runners: Map.delete(state.pending_runners, ref),
+            pending_min_runners: pending_min_runners,
+            min_boot_retries: state.min_boot_retries + if(min?, do: 1, else: 0)
+        }
+
+        state = maybe_on_grow_end(state, pid, {:exit, reason})
+
+        # we rate limit this to avoid many failed async boot attempts
+        if min_runner_deficit(state) > 0 or has_unmet_servicable_demand?(state) do
+          schedule_async_boot_runner(state)
         else
-          maybe_on_grow_end(state, pid, {:exit, reason})
+          state
         end
 
       %{} ->
         state
     end
+  end
+
+  defp pop_pending_min_runner(%MapSet{} = pending_min_runners, ref) do
+    {MapSet.member?(pending_min_runners, ref), MapSet.delete(pending_min_runners, ref)}
   end
 
   defp maybe_on_grow_end(%Pool{on_grow_end: on_grow_end} = state, pid, result) do
@@ -857,8 +925,15 @@ defmodule FLAME.Pool do
     %{^ref => task_pid} = state.pending_runners
     Process.demonitor(ref, [:flush])
 
-    new_state = %{state | pending_runners: Map.delete(state.pending_runners, ref)}
-    {runner, new_state} = put_runner(new_state, pid)
+    {min?, pending_min_runners} = pop_pending_min_runner(state.pending_min_runners, ref)
+
+    new_state = %{
+      state
+      | pending_runners: Map.delete(state.pending_runners, ref),
+        pending_min_runners: pending_min_runners
+    }
+
+    {runner, new_state} = put_runner(new_state, pid, min?)
     new_state = maybe_on_grow_end(new_state, task_pid, :ok)
 
     # pop waiting callers up to max_concurrency, but we must handle:
